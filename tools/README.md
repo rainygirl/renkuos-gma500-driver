@@ -41,6 +41,5 @@ gcc -o probe probe.c -I/boot/system/develop/headers/private/drivers
 `ovapp.cpp` 는 BeAPI 를 쓰므로 `g++ -o ovapp ovapp.cpp -lbe` 로 빌드한다.
 
 오버레이(`ovtest`)를 켜면 디스플레이 FIFO 가 굶어 화면이 죽고, `dispkick` 도
-`panelpower` 도 되살리지 못한다. 재부팅해야 한다. 이 칩에 오버레이 평면이
-없다는 것을 확인한 경위는 AGENTS.md 에 있다. 스프라이트(`spritetest`)는
+`panelpower` 도 되살리지 못한다. 재부팅해야 한다. 스프라이트(`spritetest`)는
 안전하다.

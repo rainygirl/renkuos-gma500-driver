@@ -1,3 +1,5 @@
 objects.*/
 build/
 *.o
+AGENTS.md
+AGENTS.ko.md

@@ -61,7 +61,7 @@ listimage $(ps | grep [a]pp_server | head -1 | awk '{print $2}') | grep accelera
 ```
 
 It should print `poulsbo.accelerant`. If it prints `vesa.accelerant`, the
-driver did not take over - see [AGENTS.md](AGENTS.md).
+driver did not take over.
 
 ## Going back to VESA
 
@@ -97,8 +97,7 @@ the same copy on the engine, so the cached-memory path is already the faster
 one.
 
 The hooks are kept because they are correct and cost nothing, and because
-anything that drives this accelerant directly can use them. See
-[AGENTS.md](AGENTS.md) for the full measurements.
+anything that drives this accelerant directly can use them.
 
 ## Sprite plane
 
@@ -110,7 +109,7 @@ surface composited by the display engine, positioned anywhere on screen.
 There is no YUV conversion and no scaling; display planes on this chip are RGB
 only and show their source 1:1. Note also that Haiku's own overlay path does not
 currently hand the pixel buffer to the application correctly, so the hooks are
-not usable from an app until that is fixed. See [AGENTS.md](AGENTS.md).
+not usable from an app until that is fixed.
 
 ## What this driver does not do
 
@@ -127,5 +126,4 @@ Parts of this driver were developed with the assistance of AI coding tools
 
 ## License
 
-MIT. Development notes - what the registers do, what was measured, and which
-two mistakes cost the most time - are in [AGENTS.md](AGENTS.md).
+MIT.
