@@ -25,6 +25,12 @@ Sony VAIO P のような Intel SCH US15W (Poulsbo、いわゆる「GMA500」) �
 ネットワークキットに TLS がありません。`http://pkgman.rainygirl.com/x86_gcc2` を
 使ってください。
 
+または 1 行のコマンドでも入れられます。アーキテクチャに合うリポジトリを自動で選びます ([説明](https://github.com/rainygirl/renkuos-rappmarket/blob/main/README.ja.md)):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/rainygirl/renkuos-rappmarket/main/install.sh | sh -s -- gma500
+```
+
 ## ソースからインストール
 
 Haiku マシン上で:
