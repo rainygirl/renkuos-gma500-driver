@@ -12,24 +12,16 @@ Sony VAIO P のような Intel SCH US15W (Poulsbo、いわゆる「GMA500」) �
 では表示エンジンがスキャンアウト時にポインターを合成するため、その処理自体が
 なくなります。
 
-## pkgman でインストール
+## VAIO P 用 RenkuOS に標準搭載
 
-| Haiku | コマンド |
-| --- | --- |
-| 32 ビット x86 (x86_gcc2) | `pkgman add-repo https://pkgman.rainygirl.com/x86_gcc2`<br>`pkgman install gma500` |
+[VAIO P 用 RenkuOS イメージ](https://github.com/rainygirl/renkuos-sony-vaio-p-patch)
+にはこのドライバーがベースシステムに入っています。以前の `gma500` パッケージより
+新しいビルドなので、インストールするものはありません。`gma500` パッケージは
+pkgman リポジトリから外しました。以前インストールした場合は
+`pkgman uninstall gma500` で削除して再起動してください。ベースシステムの
+ドライバーが使われます。
 
-**インストール後は再起動してください。** カーネルはグラフィックドライバーを起動時に
-読み込むため、再起動するまで何も変わりません。
-
-`pkgman add-repo` が `Operation not supported` で失敗する場合、そのイメージの
-ネットワークキットに TLS がありません。`http://pkgman.rainygirl.com/x86_gcc2` を
-使ってください。
-
-または 1 行のコマンドでも入れられます。アーキテクチャに合うリポジトリを自動で選びます ([説明](https://github.com/rainygirl/renkuos-rappmarket/blob/main/README.ja.md)):
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/rainygirl/renkuos-rappmarket/main/install.sh | sh -s -- gma500
-```
+ほかの Haiku イメージではソースからインストールしてください。
 
 ## ソースからインストール
 

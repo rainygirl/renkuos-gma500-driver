@@ -12,23 +12,15 @@ pixels. On a 1.33 GHz Atom with no 2D acceleration that work is visible. With
 this driver the display engine composites the pointer at scan-out instead, and
 none of that happens.
 
-## Install with pkgman
+## Built into RenkuOS for the VAIO P
 
-| Haiku | Commands |
-| --- | --- |
-| 32-bit x86 (x86_gcc2) | `pkgman add-repo https://pkgman.rainygirl.com/x86_gcc2`<br>`pkgman install gma500` |
+The [RenkuOS VAIO P image](https://github.com/rainygirl/renkuos-sony-vaio-p-patch)
+carries this driver in its base system, in a newer build than the old `gma500`
+package, so there is nothing to install there. The `gma500` package has been
+taken out of the pkgman repository. If you installed it earlier, remove it
+(`pkgman uninstall gma500`) and reboot: the base system's copy takes over.
 
-**Reboot after installing.** The kernel loads graphics drivers at boot, so the
-driver does nothing until the machine restarts.
-
-If `pkgman add-repo` fails with `Operation not supported`, the network kit of
-that image has no TLS; use `http://pkgman.rainygirl.com/x86_gcc2` instead.
-
-Or with one command, which picks the repository for the architecture by itself ([how it works](https://github.com/rainygirl/renkuos-rappmarket#install-with-one-command)):
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/rainygirl/renkuos-rappmarket/main/install.sh | sh -s -- gma500
-```
+On other Haiku images, install from source.
 
 ## Install from source
 

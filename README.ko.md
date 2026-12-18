@@ -12,23 +12,15 @@ VESA 드라이버로는 되지 않는 일입니다.
 드라이버를 쓰면 디스플레이 엔진이 스캔아웃 단계에서 포인터를 합성하므로 그
 과정이 통째로 사라집니다.
 
-## pkgman으로 설치
+## VAIO P용 RenkuOS에 기본 포함
 
-| Haiku | 명령 |
-| --- | --- |
-| 32비트 x86 (x86_gcc2) | `pkgman add-repo https://pkgman.rainygirl.com/x86_gcc2`<br>`pkgman install gma500` |
+[VAIO P용 RenkuOS 이미지](https://github.com/rainygirl/renkuos-sony-vaio-p-patch)에는
+이 드라이버가 기본 시스템에 들어 있습니다. 예전 `gma500` 패키지보다 새 빌드이므로
+따로 설치할 것이 없습니다. `gma500` 패키지는 pkgman 저장소에서 내렸습니다. 예전에
+설치했다면 `pkgman uninstall gma500`으로 제거한 뒤 재부팅하십시오. 기본 시스템의
+드라이버가 쓰입니다.
 
-**설치한 뒤 재부팅하십시오.** 커널은 그래픽 드라이버를 부팅할 때 읽으므로,
-재부팅 전까지는 아무것도 달라지지 않습니다.
-
-`pkgman add-repo`가 `Operation not supported`로 실패하면 그 이미지의 네트워크
-킷에 TLS가 없는 것입니다. 주소의 `https://`를 `http://`로 바꿔 쓰십시오.
-
-또는 명령 한 줄로 설치할 수도 있습니다. 아키텍처에 맞는 저장소를 알아서 고릅니다([설명](https://github.com/rainygirl/renkuos-rappmarket/blob/main/README.ko.md)):
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/rainygirl/renkuos-rappmarket/main/install.sh | sh -s -- gma500
-```
+다른 Haiku 이미지에서는 소스에서 설치하십시오.
 
 ## 소스에서 설치
 
