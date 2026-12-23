@@ -20,8 +20,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <syslog.h>
 #include <unistd.h>
 
+#include "overlay_regs.h"
 #include "poulsbo.h"
 
 static int sDeviceFD = -1;
@@ -38,12 +40,6 @@ static uint16 sHotX = 0;
 static uint16 sHotY = 0;
 static bool sCursorVisible = false;
 
-/* 스프라이트 평면 상태. 버퍼는 하나만 내준다 - 스톨른에 남는 자리가
-   3 MB 안팎이고, 이 기기에서 오버레이를 두 개 이상 쓸 일은 없다. */
-static overlay_buffer sOverlayBuffer;
-static bool sOverlayBufferUsed = false;
-static bool sOverlayTokenUsed = false;
-static bool sSpriteVisible = false;
 
 
 static void
@@ -165,6 +161,9 @@ init_common(int fd, bool isClone)
 }
 
 
+static void overlay_shutdown(void);
+
+
 static void
 uninit_common(void)
 {
@@ -197,8 +196,10 @@ static void
 poulsbo_uninit_accelerant(void)
 {
 	sCursorVisible = false;
-	if (sRegisters != NULL)
+	if (sRegisters != NULL) {
 		arm_cursor();
+		overlay_shutdown();
+	}
 	uninit_common();
 }
 
@@ -548,28 +549,264 @@ poulsbo_invert_rectangle(engine_token* engineToken, fill_rect_params* list,
 
 
 
-//	#pragma mark - 스프라이트 평면 (오버레이 훅)
+//	#pragma mark - 오버레이
 
 
-/* 이 칩에는 오버레이 평면이 없다. 데이터시트(문서 319537) 9.3.1 이 평면을
-   Display / Cursor / VGA 셋만 열거하고 overlay 라는 말은 105 쪽 어디에도
-   없다. 대신 평면 C 를 스프라이트로 파이프 B 에 붙일 수 있다. RGB 전용이고
-   확대·축소가 없으므로 1:1 로만 내준다. app_server 는 이 훅들을 실제로
-   호출하므로(BitmapManager.cpp 의 AcquireOverlayChannel), 영상 창이 이
-   경로를 타면 프레임마다 일어나던 CPU 합성이 사라진다. */
+/* 오버레이 엔진은 YUV 를 받아 확대·축소한다. 레지스터 이미지는
+   overlay_regs.c(Poulsback 의 것을 옮긴 것)가 만들고, 여기서는 Haiku 의
+   훅을 그 입력으로 옮기고, 켜는 순서를 지킨다:
+
+     1. 꺼져 있던 오버레이는 먼저 꺼진 이미지(OCMD 0, 파이프 비트만)를
+        적재하고 기다린다 - 픽셀을 가져오지 않는 주소 확인이다.
+     2. 선형 감마를 쓴다.
+     3. 프레임을 적재한다.
+
+   적재는 다음 vblank 에 일어난다. 이미지 페이지는 하나뿐이라 새로 쓰기 전에
+   앞의 적재가 끝났는지 본다. 끝난 뒤에는 기다리지 않는다 - app_server 의
+   스레드를 프레임마다 한 프레임씩 붙잡지 않으려는 것이다.
+
+   버퍼는 드라이버가 GTT 의 오버레이 창에 묶어 준 시스템 RAM 이다. 버퍼마다
+   드라이버의 영역을 B_CLONEABLE_AREA 로 clone 한다 - app_server 가 앱에
+   넘겨줄 때(Overlay::_UpdateClientData) 그 영역을 다시 clone 하기 때문이다.
+   그 메모리는 캐시를 거치고 디스플레이 엔진은 캐시를 보지 않으므로, 적재
+   전에 보일 버퍼와 레지스터 이미지를 clflush 로 RAM 에 내린다. 앱이 쓴
+   줄도 같은 물리 주소라 함께 내려간다. */
+
+#define OVERLAY_MAX_BUFFERS		8
+#define OVERLAY_LOAD_TIMEOUT	100000		/* 24 Hz 의 두 프레임 */
+
+typedef struct {
+	overlay_buffer	buffer;
+	uint32			offset;		/* 창 안의 위치 */
+	uint32			size;
+	area_id			clone;
+	bool			used;
+} poulsbo_overlay;
+
+static poulsbo_overlay sOverlays[OVERLAY_MAX_BUFFERS];
+static area_id sImageClone = -1;
+static uint8* sImage = NULL;
+static uint32 sImageOffset = 0;		/* 레지스터 이미지 페이지, 창 안 */
+static uint32 sImagePhysical = 0;
+static bool sImageAllocated = false;
+static struct poulsback_overlay_image sShadow;
+static uint32 sTables[5];			/* 계수표를 만든 원본·창 크기와 형식 */
+static bool sOverlayTokenUsed = false;
+static bool sOverlayOn = false;
+static bool sOverlayBuffer1 = false;
+static bool sOverlayHeld = false;	/* 적재가 끝내 오지 않았다 */
+static bool sOverlayPending = false;	/* 적재를 기다리는 쓰기가 있다 */
+static bool sFifoSet = false;
+
+
+static void
+free_overlay_memory(uint32 offset)
+{
+	poulsbo_overlay_memory memory;
+
+	memory.magic = POULSBO_PRIVATE_MAGIC;
+	memory.size = 0;
+	memory.offset = offset;
+	memory.physical = 0;
+	ioctl(sDeviceFD, POULSBO_FREE_OVERLAY_MEMORY, &memory, sizeof(memory));
+}
+
+
+/* 드라이버에서 페이지를 받아 이 팀에 clone 한다. */
+static bool
+overlay_memory(uint32 size, uint32* _offset, uint32* _physical,
+	area_id* _clone, uint8** _address)
+{
+	poulsbo_overlay_memory memory;
+
+	memory.magic = POULSBO_PRIVATE_MAGIC;
+	memory.size = size;
+	memory.offset = 0;
+	memory.physical = 0;
+	memory.area = -1;
+	if (ioctl(sDeviceFD, POULSBO_ALLOCATE_OVERLAY_MEMORY, &memory,
+			sizeof(memory)) != 0)
+		return false;
+	*_clone = clone_area("poulsbo overlay buffer", (void**)_address,
+		B_ANY_ADDRESS, B_READ_AREA | B_WRITE_AREA | B_CLONEABLE_AREA,
+		memory.area);
+	if (*_clone < B_OK) {
+		free_overlay_memory(memory.offset);
+		return false;
+	}
+	*_offset = memory.offset;
+	if (_physical != NULL)
+		*_physical = memory.physical;
+	return true;
+}
+
+
+/* 레지스터 이미지 페이지를 하나 잡는다. 오버레이가 처음 요청될 때 한
+   번만 한다. */
+static bool
+overlay_ready(void)
+{
+	if (sShared->overlay_window_size == 0 || sOverlayHeld)
+		return false;
+	if (!sImageAllocated) {
+		if (!overlay_memory(B_PAGE_SIZE, &sImageOffset, &sImagePhysical,
+				&sImageClone, &sImage))
+			return false;
+		sImageAllocated = true;
+	}
+	return true;
+}
+
+
+/* [address, address + size) 의 캐시 줄을 RAM 에 내린다. Atom 의 캐시
+   줄은 64 바이트다. mfence 로 앞뒤의 쓰기와 순서를 맞춘다. */
+static void
+flush_cache(const uint8* address, uint32 size)
+{
+	const uint8* line = (const uint8*)((addr_t)address & ~(addr_t)63);
+	const uint8* end = address + size;
+
+	__asm__ __volatile__("mfence" ::: "memory");
+	for (; line < end; line += 64)
+		__asm__ __volatile__("clflush %0" :: "m"(*line));
+	__asm__ __volatile__("mfence" ::: "memory");
+}
+
+
+static bool
+overlay_wait_loaded(void)
+{
+	bigtime_t end;
+	int attempt;
+
+	if (!sOverlayPending)
+		return true;
+	for (attempt = 0; attempt < 2; attempt++) {
+		end = system_time() + OVERLAY_LOAD_TIMEOUT;
+		while (system_time() < end) {
+			if ((read32(PSB_DOVSTA) & PSB_OVL_LOADED) != 0) {
+				sOverlayPending = false;
+				return true;
+			}
+			snooze(500);
+		}
+		/* 한 번은 다시 써 본다 */
+		syslog(LOG_WARNING, "poulsbo: overlay load missed (DOVSTA %08lx, "
+			"PIPEBSTAT %08lx)\n", (unsigned long)read32(PSB_DOVSTA),
+			(unsigned long)read32(PSB_PIPEBSTAT));
+		write32(PSB_OVADD, sImagePhysical | 1);
+		(void)read32(PSB_OVADD);
+	}
+	/* 엔진의 상태를 알 수 없다. 이 부팅 동안은 오버레이를 더 쓰지 않는다 -
+	   app_server 는 오버레이 없이 그린다. */
+	sOverlayHeld = true;
+	sOverlayPending = false;
+	syslog(LOG_ERR, "poulsbo: overlay held, it no longer loads\n");
+	return false;
+}
+
+
+/* 그림자 이미지를 페이지에 쓰고 적재를 건다. 앞의 적재는 끝나 있어야 한다. */
+static void
+overlay_load(void)
+{
+	memcpy(sImage, &sShadow, sizeof(sShadow));
+	flush_cache(sImage, sizeof(sShadow));
+	write32(PSB_OVADD, sImagePhysical | 1);
+	(void)read32(PSB_OVADD);
+	sOverlayPending = true;
+}
+
+
+static void
+overlay_gamma(void)
+{
+	static const uint32 kGamma[] = { 0x080808, 0x101010, 0x202020, 0x404040,
+		0x808080, 0xc0c0c0 };
+	uint32 i;
+
+	for (i = 0; i < sizeof(kGamma) / sizeof(kGamma[0]); i++)
+		write32(PSB_OGAMC0 - 4 * i, kGamma[i]);
+}
+
+
+/* 디스플레이 FIFO 를 EMGD 의 분할로 나누고 SGX 의 메모리 우선순위를
+   디스플레이 아래로 내린다. gma500 의 분할은 오버레이에 한두 캐시라인만
+   남겨, 메모리가 바쁠 때 확대한 영상이 언더런을 냈다(Poulsback, HW-OVL-007).
+   처음 켤 때 한 번 쓰고 그대로 둔다. */
+static void
+overlay_fifo(void)
+{
+	if (sFifoSet)
+		return;
+	syslog(LOG_INFO, "poulsbo: overlay FIFO split, DSPARB %08lx -> %08x, "
+		"G_DEBUG %08lx\n", (unsigned long)read32(PSB_DSPARB), PSB_DSPARB_EMGD,
+		(unsigned long)read32(PSB_G_DEBUG));
+	write32(PSB_DSPARB, PSB_DSPARB_EMGD);
+	write32(PSB_G_DEBUG, read32(PSB_G_DEBUG) | PSB_G_DEBUG_DISPLAY_FIRST);
+	(void)read32(PSB_G_DEBUG);
+	sFifoSet = true;
+}
+
+
+static void
+overlay_off(void)
+{
+	if (!sOverlayOn || sOverlayHeld)
+		return;
+	if (!overlay_wait_loaded())
+		return;
+	poulsback_overlay_word(&sShadow, POULSBACK_OVL_OCMD) = 0;
+	overlay_load();
+	overlay_wait_loaded();
+	sOverlayOn = false;
+	sOverlayBuffer1 = false;
+}
+
+
+/* accelerant 를 내릴 때: 엔진이 풀릴 페이지를 읽지 않게 끄고, 잡은 메모리를
+   돌려준다. 드라이버도 장치가 닫힐 때 남은 것을 풀지만, 끄는 것은 여기서만
+   할 수 있다. */
+static void
+overlay_shutdown(void)
+{
+	int i;
+
+	overlay_off();
+	for (i = 0; i < OVERLAY_MAX_BUFFERS; i++) {
+		if (sOverlays[i].used) {
+			delete_area(sOverlays[i].clone);
+			free_overlay_memory(sOverlays[i].offset);
+			sOverlays[i].used = false;
+		}
+	}
+	if (sImageAllocated) {
+		delete_area(sImageClone);
+		/* 적재가 끝나지 않은 엔진이 읽을 수 있는 페이지는 돌려주지
+		   않는다 - 장치가 닫힐 때 드라이버가 푼다 */
+		if (!sOverlayHeld)
+			free_overlay_memory(sImageOffset);
+	}
+	sImageAllocated = false;
+	sImageClone = -1;
+	sImage = NULL;
+}
+
 
 static uint32
 poulsbo_overlay_count(const display_mode* mode)
 {
-	return sShared->sprite_size > 0 ? 1 : 0;
+	return sShared->overlay_window_size > 0 ? 1 : 0;
 }
 
 
 static const uint32*
 poulsbo_overlay_supported_spaces(const display_mode* mode)
 {
-	/* 디스플레이 평면의 픽셀 포맷 필드에는 YUV 값이 없다. RGB 뿐이다. */
-	static const uint32 kSpaces[] = { B_RGB16, B_RGB32, 0 };
+	/* B_YCbCr422 은 Y0 Cb Y1 Cr 순서 - 엔진의 YUYV(OCMD 0x2000)다.
+	   B_RGB32 는 B G R X 바이트로, 엔진이 변환기를 건너뛰고 보여 준다
+	   (너비 960 까지). */
+	static const uint32 kSpaces[] = { B_YCbCr422, B_RGB32, 0 };
 	return kSpaces;
 }
 
@@ -577,60 +814,97 @@ poulsbo_overlay_supported_spaces(const display_mode* mode)
 static uint32
 poulsbo_overlay_supported_features(uint32 colorSpace)
 {
-	return B_OVERLAY_COLOR_KEY;
+	return B_OVERLAY_COLOR_KEY | B_OVERLAY_HORIZONTAL_FILTERING
+		| B_OVERLAY_VERTICAL_FILTERING;
 }
 
 
 static const overlay_buffer*
 poulsbo_allocate_overlay_buffer(color_space space, uint16 width, uint16 height)
 {
-	uint32 bytesPerPixel;
-	uint32 bytesPerRow;
-
-	if (sOverlayBufferUsed || width == 0 || height == 0)
-		return NULL;
+	uint32 bytesPerPixel, bytesPerRow, size, offset;
+	area_id clone;
+	uint8* address;
+	int i;
 
 	switch (space) {
-		case B_RGB16:
+		case B_YCbCr422:
 			bytesPerPixel = 2;
+			if (width > POULSBACK_OVL_SRC_MAX_W
+				|| height > POULSBACK_OVL_SRC_MAX_H)
+				return NULL;
 			break;
 		case B_RGB32:
 			bytesPerPixel = 4;
+			if (width > POULSBACK_OVL_SRC_MAX_W_RGB
+				|| height > POULSBACK_OVL_SRC_MAX_H_RGB)
+				return NULL;
 			break;
 		default:
 			return NULL;
 	}
-
-	/* 스트라이드는 64 바이트에 맞춘다 - 디스플레이 평면이 캐시라인
-	   단위로 읽는다. */
-	bytesPerRow = ((uint32)width * bytesPerPixel + 63) & ~63;
-	if (bytesPerRow * height > sShared->sprite_size)
+	if (width < 4 || height < 4 || !overlay_ready())
 		return NULL;
 
-	sOverlayBuffer.space = space;
-	sOverlayBuffer.width = width;
-	sOverlayBuffer.height = height;
-	sOverlayBuffer.bytes_per_row = bytesPerRow;
-	sOverlayBuffer.buffer = sFramebuffer + sShared->sprite_offset;
-	sOverlayBuffer.buffer_dma = (void*)(sShared->framebuffer_physical
-		+ sShared->sprite_offset);
-	sOverlayBufferUsed = true;
-	return &sOverlayBuffer;
+	for (i = 0; i < OVERLAY_MAX_BUFFERS; i++) {
+		if (!sOverlays[i].used)
+			break;
+	}
+	if (i == OVERLAY_MAX_BUFFERS)
+		return NULL;
+
+	/* 엔진은 64 바이트 단위로 줄을 읽고, 피치는 64 의 배수여야 한다 */
+	bytesPerRow = ((uint32)width * bytesPerPixel + 63) & ~63u;
+	size = bytesPerRow * height;
+	if (!overlay_memory(size, &offset, NULL, &clone, &address))
+		return NULL;
+
+	memset(&sOverlays[i], 0, sizeof(sOverlays[i]));
+	sOverlays[i].buffer.space = space;
+	sOverlays[i].buffer.width = width;
+	sOverlays[i].buffer.height = height;
+	sOverlays[i].buffer.bytes_per_row = bytesPerRow;
+	sOverlays[i].buffer.buffer = address;
+	sOverlays[i].buffer.buffer_dma
+		= (void*)(addr_t)(sShared->overlay_window_gtt + offset);
+	sOverlays[i].offset = offset;
+	sOverlays[i].size = size;
+	sOverlays[i].clone = clone;
+	sOverlays[i].used = true;
+	return &sOverlays[i].buffer;
+}
+
+
+static poulsbo_overlay*
+find_overlay(const overlay_buffer* buffer)
+{
+	int i;
+	for (i = 0; i < OVERLAY_MAX_BUFFERS; i++) {
+		if (sOverlays[i].used && &sOverlays[i].buffer == buffer)
+			return &sOverlays[i];
+	}
+	return NULL;
 }
 
 
 static status_t
 poulsbo_release_overlay_buffer(const overlay_buffer* buffer)
 {
-	if (buffer != &sOverlayBuffer)
+	poulsbo_overlay* overlay = find_overlay(buffer);
+	uint32 base;
+
+	if (overlay == NULL)
 		return B_BAD_VALUE;
-	if (sSpriteVisible) {
-		write32(PSB_DSPCCNTR, 0);
-		write32(PSB_DSPCLINOFF, 0);
-		(void)read32(PSB_DSPCLINOFF);
-		sSpriteVisible = false;
+	/* 지금 보이는 버퍼라면 먼저 끈다 - 풀린 페이지를 엔진이 읽게 둘 수 없다 */
+	base = sShared->overlay_window_gtt + overlay->offset;
+	if (sOverlayOn) {
+		uint32 shown = poulsback_overlay_word(&sShadow, POULSBACK_OVL_OBUF_0Y);
+		if (shown >= base && shown < base + overlay->size)
+			overlay_off();
 	}
-	sOverlayBufferUsed = false;
+	delete_area(overlay->clone);
+	free_overlay_memory(overlay->offset);
+	overlay->used = false;
 	return B_OK;
 }
 
@@ -639,33 +913,34 @@ static status_t
 poulsbo_get_overlay_constraints(const display_mode* mode,
 	const overlay_buffer* buffer, overlay_constraints* constraints)
 {
-	if (constraints == NULL)
+	if (constraints == NULL || buffer == NULL)
 		return B_BAD_VALUE;
 	memset(constraints, 0, sizeof(overlay_constraints));
 
-	constraints->view.h_alignment = 0;
+	/* 원본의 시작과 너비는 짝수여야 한다 (4:2:2 의 화소 쌍) */
+	constraints->view.h_alignment = 1;
 	constraints->view.v_alignment = 0;
-	constraints->view.width_alignment = 7;
+	constraints->view.width_alignment = 1;
 	constraints->view.height_alignment = 0;
 	constraints->view.width.min = 4;
 	constraints->view.height.min = 4;
-	constraints->view.width.max = mode->virtual_width;
-	constraints->view.height.max = mode->virtual_height;
+	constraints->view.width.max = buffer->width;
+	constraints->view.height.max = buffer->height;
 
 	constraints->window.h_alignment = 0;
 	constraints->window.v_alignment = 0;
 	constraints->window.width_alignment = 0;
 	constraints->window.height_alignment = 0;
-	constraints->window.width.min = 4;
-	constraints->window.height.min = 4;
+	constraints->window.width.min = 2;
+	constraints->window.height.min = 2;
 	constraints->window.width.max = mode->virtual_width;
 	constraints->window.height.max = mode->virtual_height;
 
-	/* 확대·축소가 없다. 스프라이트 평면은 원본을 1:1 로만 내보낸다. */
-	constraints->h_scale.min = 1.0f;
-	constraints->h_scale.max = 1.0f;
-	constraints->v_scale.min = 1.0f;
-	constraints->v_scale.max = 1.0f;
+	/* 확대는 얼마든지, 축소는 4 배 미만 */
+	constraints->h_scale.min = 0.26f;
+	constraints->h_scale.max = 16.0f;
+	constraints->v_scale.min = 0.26f;
+	constraints->v_scale.max = 16.0f;
 	return B_OK;
 }
 
@@ -673,7 +948,7 @@ poulsbo_get_overlay_constraints(const display_mode* mode,
 static overlay_token
 poulsbo_allocate_overlay(void)
 {
-	if (sOverlayTokenUsed)
+	if (sOverlayTokenUsed || !overlay_ready())
 		return NULL;
 	sOverlayTokenUsed = true;
 	return (overlay_token)&sOverlayTokenUsed;
@@ -685,12 +960,7 @@ poulsbo_release_overlay(overlay_token token)
 {
 	if (token != (overlay_token)&sOverlayTokenUsed)
 		return B_BAD_VALUE;
-	if (sSpriteVisible) {
-		write32(PSB_DSPCCNTR, 0);
-		write32(PSB_DSPCLINOFF, 0);
-		(void)read32(PSB_DSPCLINOFF);
-		sSpriteVisible = false;
-	}
+	overlay_off();
 	sOverlayTokenUsed = false;
 	return B_OK;
 }
@@ -700,89 +970,136 @@ static status_t
 poulsbo_configure_overlay(overlay_token token, const overlay_buffer* buffer,
 	const overlay_window* window, const overlay_view* view)
 {
-	uint32 control;
-	uint32 offset;
-	uint32 bytesPerPixel;
+	struct poulsback_overlay_source source;
+	struct poulsback_overlay_dest dest;
+	poulsbo_overlay* overlay;
 	int32 left, top, right, bottom;
-	int32 srcX, srcY;
+	int32 srcLeft, srcTop, srcRight, srcBottom;
+	uint32 modeWidth = sShared->current_mode.virtual_width;
+	uint32 modeHeight = sShared->current_mode.virtual_height;
+	uint32 tables[5];
+	uint32 keyRGB, keyIgnore;
+	bool keyOn;
 
-	if (token != (overlay_token)&sOverlayTokenUsed
-		|| buffer != &sOverlayBuffer)
+	if (token != (overlay_token)&sOverlayTokenUsed)
 		return B_BAD_VALUE;
+	if (sOverlayHeld)
+		return B_ERROR;
 
-	if (window == NULL || view == NULL) {
-		/* 끄라는 뜻이다. */
-		if (sSpriteVisible) {
-			write32(PSB_DSPCCNTR, 0);
-			write32(PSB_DSPCLINOFF, 0);
-			(void)read32(PSB_DSPCLINOFF);
-			sSpriteVisible = false;
-		}
+	if (buffer == NULL || window == NULL || view == NULL) {
+		overlay_off();
 		return B_OK;
 	}
+	overlay = find_overlay(buffer);
+	if (overlay == NULL || view->width == 0 || view->height == 0
+		|| window->width == 0 || window->height == 0)
+		return B_BAD_VALUE;
 
-	/* 화면 밖으로 나가는 부분은 잘라 낸다. 스프라이트에는 확대·축소가
-	   없으므로 원본 시작점도 같은 만큼 민다. */
+	/* 창을 화면 안으로 자르고, 잘린 만큼 원본도 같은 비율로 자른다 */
 	left = window->h_start;
 	top = window->v_start;
 	right = left + window->width;
 	bottom = top + window->height;
-	if (right > (int32)sShared->current_mode.virtual_width)
-		right = sShared->current_mode.virtual_width;
-	if (bottom > (int32)sShared->current_mode.virtual_height)
-		bottom = sShared->current_mode.virtual_height;
-
-	/* 원본에서 읽기 시작할 픽셀. 화면 밖으로 잘린 만큼 민다. */
-	bytesPerPixel = buffer->space == B_RGB16 ? 2 : 4;
-	srcX = view->h_start;
-	srcY = view->v_start;
-	if (left < 0) {
-		srcX -= left;
-		left = 0;
-	}
-	if (top < 0) {
-		srcY -= top;
-		top = 0;
-	}
-	/* 평면이 버퍼 끝을 넘어 읽지 않게 한다 - 넘으면 스톨른 밖의 메모리가
-	   화면에 뿌려진다. */
-	if (srcX >= buffer->width || srcY >= buffer->height) {
-		left = right;
-	} else {
-		if (right - left > buffer->width - srcX)
-			right = left + (buffer->width - srcX);
-		if (bottom - top > buffer->height - srcY)
-			bottom = top + (buffer->height - srcY);
-	}
-	offset = (uint32)srcY * buffer->bytes_per_row
-		+ (uint32)srcX * bytesPerPixel;
-
-	if (left >= right || top >= bottom) {
-		if (sSpriteVisible) {
-			write32(PSB_DSPCCNTR, 0);
-			write32(PSB_DSPCLINOFF, 0);
-			(void)read32(PSB_DSPCLINOFF);
-			sSpriteVisible = false;
-		}
+	if (left < 0) left = 0;
+	if (top < 0) top = 0;
+	if (right > (int32)modeWidth) right = modeWidth;
+	if (bottom > (int32)modeHeight) bottom = modeHeight;
+	/* 엔진은 짝수 시작과 크기만 받는다 */
+	left = (left + 1) & ~1;
+	top = (top + 1) & ~1;
+	right &= ~1;
+	bottom &= ~1;
+	if (right - left < 2 || bottom - top < 2) {
+		overlay_off();
 		return B_OK;
 	}
 
-	control = PSB_PLANE_ENABLE | PSB_PLANE_SEL_PIPE_B
-		| PSB_SPRITE_ABOVE_DISPLAY;
-	control |= buffer->space == B_RGB16
-		? PSB_PLANE_FORMAT_RGB16 : PSB_PLANE_FORMAT_RGB32;
+	srcLeft = view->h_start + (int32)(((int64)(left - window->h_start)
+		* view->width) / window->width);
+	srcRight = view->h_start + (int32)(((int64)(right - window->h_start)
+		* view->width) / window->width);
+	srcTop = view->v_start + (int32)(((int64)(top - window->v_start)
+		* view->height) / window->height);
+	srcBottom = view->v_start + (int32)(((int64)(bottom - window->v_start)
+		* view->height) / window->height);
+	if (srcRight > buffer->width) srcRight = buffer->width;
+	if (srcBottom > buffer->height) srcBottom = buffer->height;
+	srcLeft &= ~1;
+	srcRight &= ~1;
 
-	write32(PSB_DSPCSTRIDE, buffer->bytes_per_row);
-	write32(PSB_DSPCPOS, ((uint32)top << 16) | (uint32)left);
-	write32(PSB_DSPCSIZE, ((uint32)(bottom - top - 1) << 16)
-		| (uint32)(right - left - 1));
-	write32(PSB_DSPCTILEOFF, 0);
-	write32(PSB_DSPCCNTR, control);
-	/* 평면 레지스터는 주소 레지스터를 써야 반영된다. 이 세대는 SURF 가
-	   아니라 LINOFF 가 주소다 - SURF 에 쓴 값은 되읽히지 않는다. */
-	write32(PSB_DSPCLINOFF, sShared->sprite_offset + offset);
-	(void)read32(PSB_DSPCLINOFF);
-	sSpriteVisible = true;
+	memset(&source, 0, sizeof(source));
+	source.format = buffer->space == B_RGB32
+		? POULSBACK_OVERLAY_XRGB8888 : POULSBACK_OVERLAY_YUYV;
+	source.base[0] = sShared->overlay_window_gtt + overlay->offset;
+	source.pitch[0] = buffer->bytes_per_row;
+	source.pitch[1] = buffer->bytes_per_row;
+	source.x = srcLeft < 0 ? 0 : srcLeft;
+	source.y = srcTop < 0 ? 0 : srcTop;
+	source.width = srcRight > (int32)source.x ? srcRight - source.x : 0;
+	source.height = srcBottom > (int32)source.y ? srcBottom - source.y : 0;
+	source.bt709 = false;
+
+	dest.x = left;
+	dest.y = top;
+	dest.width = right - left;
+	dest.height = bottom - top;
+	dest.pipe = 1;		/* 패널은 파이프 B 에 있다 */
+
+	if (poulsback_overlay_check(&source, &dest, modeWidth, modeHeight,
+			sShared->current_mode.timing.pixel_clock)
+			!= POULSBACK_OVERLAY_OK) {
+		/* 엔진이 받지 않는 크기다. 보이던 것은 끈다 - app_server 는
+		   오류를 받으면 그 영역을 직접 그린다. */
+		overlay_off();
+		return B_BAD_VALUE;
+	}
+
+	/* 컬러 키: 1 차 평면의 화소가 키와 같은 곳에만 오버레이가 보인다.
+	   Haiku 의 마스크는 비교할 비트, 엔진의 마스크는 무시할 비트다. */
+	keyOn = (window->flags & B_OVERLAY_COLOR_KEY) != 0;
+	keyRGB = ((uint32)window->red.value << 16)
+		| ((uint32)window->green.value << 8) | window->blue.value;
+	keyIgnore = ~(((uint32)window->red.mask << 16)
+		| ((uint32)window->green.mask << 8) | window->blue.mask) & 0xffffff;
+
+	if (!overlay_wait_loaded())
+		return B_ERROR;
+
+	if (!sOverlayOn) {
+		overlay_fifo();
+		poulsback_overlay_build_off(&sShadow, POULSBACK_OVERLAY_POULSBO, 1);
+		memset(sTables, 0, sizeof(sTables));
+		overlay_load();
+		if (!overlay_wait_loaded())
+			return B_ERROR;
+		overlay_gamma();
+	}
+
+	poulsback_overlay_build(&sShadow, POULSBACK_OVERLAY_POULSBO, &source,
+		&dest, keyOn, keyRGB, sOverlayBuffer1);
+	if (keyOn) {
+		poulsback_overlay_word(&sShadow, POULSBACK_OVL_DCLRKM)
+			= 0x80000000u | keyIgnore;
+	}
+	tables[0] = source.width;
+	tables[1] = source.height;
+	tables[2] = dest.width;
+	tables[3] = dest.height;
+	tables[4] = source.format;
+	if (memcmp(tables, sTables, sizeof(tables)) != 0) {
+		if (!poulsback_overlay_build_coefficients(&sShadow,
+				POULSBACK_OVERLAY_POULSBO, &source, &dest)) {
+			overlay_off();
+			return B_ERROR;
+		}
+		memcpy(sTables, tables, sizeof(tables));
+	}
+	/* 앱이 쓴 프레임을 RAM 에 내린다. 보일 줄만 내리면 되지만, 버퍼 전체가
+	   720p 에서도 2 MB 남짓이라 단순하게 통째로 내린다. */
+	flush_cache((const uint8*)buffer->buffer, overlay->size);
+	overlay_load();
+	sOverlayBuffer1 = !sOverlayBuffer1;
+	sOverlayOn = true;
 	return B_OK;
 }
 

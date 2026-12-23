@@ -27,6 +27,7 @@
 | `dispkick.c` | 평면(또는 파이프)을 껐다 켜서 멈춘 화면을 되살려 본다 |
 | `panelpower.c` | LVDS 패널 전원을 껐다 켠다. DPMS 구현의 바탕이다 |
 | `ovapp.cpp` | BeAPI 쪽에서 오버레이 비트맵을 만들어 훅 경로를 두드린다 |
+| `ovyuv.cpp` | 오버레이 엔진 시험. YUY2/RGB 컬러 바를 원하는 원본·창 크기로 띄운다 (`ovyuv yuv 640 360 1280 720 10`) |
 
 빌드:
 
@@ -38,8 +39,9 @@ gcc -o probe probe.c -I/boot/system/develop/headers/private/drivers
 `CR_BIF_TWOD_REQ_BASE` 에 써 넣는다. 끝난 뒤 값이 남아 있으면 accelerant 가
 보내는 명령이 엉뚱한 메모리를 읽으므로, `setbase 7f800000` 으로 되돌린다.
 
-`ovapp.cpp` 는 BeAPI 를 쓰므로 `g++ -o ovapp ovapp.cpp -lbe` 로 빌드한다.
+`ovapp.cpp` 와 `ovyuv.cpp` 는 BeAPI 를 쓰므로 `g++ -o ovyuv ovyuv.cpp -lbe` 처럼 빌드한다.
 
-오버레이(`ovtest`)를 켜면 디스플레이 FIFO 가 굶어 화면이 죽고, `dispkick` 도
-`panelpower` 도 되살리지 못한다. 재부팅해야 한다. 스프라이트(`spritetest`)는
+`ovtest` 는 i9xx 의 형식 값과 순서로 오버레이를 켜는 옛 시험이라, 켜면
+디스플레이 FIFO 가 굶어 화면이 죽고 `dispkick` 도 `panelpower` 도 되살리지
+못한다. 재부팅해야 한다. 드라이버의 오버레이는 `ovyuv` 로 시험한다. 스프라이트(`spritetest`)는
 안전하다.

@@ -91,22 +91,37 @@ one.
 The hooks are kept because they are correct and cost nothing, and because
 anything that drives this accelerant directly can use them.
 
-## Sprite plane
+## Video overlay
 
-The chip has no overlay plane - Intel's SCH US15W datasheet lists only Display,
-Cursor and VGA planes, and never uses the word "overlay". It does have a sprite
-plane, which the driver offers through Haiku's overlay hooks: a second RGB
-surface composited by the display engine, positioned anywhere on screen.
+The chip has a video overlay engine, which the driver offers through Haiku's
+overlay hooks. It reads a YUV (or RGB) buffer and scales it in hardware onto
+the panel, so a video player does no colour conversion or scaling on the CPU.
 
-There is no YUV conversion and no scaling; display planes on this chip are RGB
-only and show their source 1:1. Note also that Haiku's own overlay path does not
-currently hand the pixel buffer to the application correctly, so the hooks are
-not usable from an app until that is fixed.
+- Colour spaces: `B_YCbCr422` up to 1920x1088, and `B_RGB32` up to 960x1080.
+- Scaling: any enlargement, and reduction to just over a quarter on each axis,
+  with filtering.
+- A colour key, so windows on top of the video hide it.
+
+Buffers are system RAM that the driver binds into the last 32 MB of the GPU's
+address table (GTT). Up to 8 buffers can be open at once, so 720p and 1080p
+video both fit.
+
+Earlier versions of this driver said the chip had no overlay, and offered the
+sprite plane instead (RGB only, 1:1). That was wrong. The overlay engine's
+registers, the order it must be turned on in and the display FIFO split it
+needs all come from [Poulsback](https://github.com/ishad0w/poulsback), Alex's
+(ishad0w) open driver and documentation for the GMA 500/600. The register-image
+encoder, `src/overlay_regs.c`, is Poulsback's code under its MIT licence.
+
+Applications reach the buffers from RenkuOS commit `e021492944` (2026-12-18)
+on. Before that, Haiku's overlay path gave the application app_server's
+address of the buffer, and an app could not draw into it.
 
 ## What this driver does not do
 
-- **No 3D acceleration.** There is no public documentation for the 3D side of
-  the SGX535.
+- **No 3D acceleration.** Poulsback has since published documentation of the
+  SGX535's 3D, shader and 2D side, but this driver does not use the 3D engine
+  yet.
 - **No mode setting.** The mode the BIOS set is kept as it is. On the machines
   this targets the panel is a fixed resolution anyway.
 - **No DPMS beyond "on".**
@@ -118,4 +133,5 @@ Parts of this driver were developed with the assistance of AI coding tools
 
 ## License
 
-MIT.
+MIT. `src/overlay_regs.c` and `src/overlay_regs.h` come from Poulsback and keep
+its MIT copyright notice.

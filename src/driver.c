@@ -40,6 +40,34 @@ static area_id sCursorArea = -1;
 static poulsbo_shared_info* sShared = NULL;
 static uint8* sRegisters = NULL;
 
+/* --- 오버레이 창 ------------------------------------------------------
+ *
+ * GTT 의 끝 32 MB(맨 마지막 칸 앞의 8192 칸)를 오버레이 버퍼용으로 쓴다.
+ * BIOS 는 스톨른 뒤의 칸을 모두 스크래치 페이지로 채워 두므로, 창의 칸이
+ * 전부 그 값일 때만 창을 연다. 버퍼마다 시스템 RAM 페이지를 잡아 칸에
+ * 묶는다. 디스플레이 엔진은 GTT 를 거쳐 그 페이지를 읽고, CPU 는 그
+ * 페이지를 담은 영역(clone 가능)으로 바로 쓴다 - 이 칩에서 CPU 의 애퍼처
+ * 접근은 GTT 를 따르지 않는다(poulsbo.h 참고). 캐시는 accelerant 가
+ * 적재 전에 clflush 로 내린다. */
+#define OVERLAY_WINDOW_PAGES	8192
+#define OVERLAY_MAX_BUFFERS		16
+
+typedef struct {
+	void*	owner;		/* 할당한 열린 장치(cookie) */
+	uint32	first;		/* 창 안의 첫 페이지 */
+	uint32	pages;
+	area_id	area;		/* 페이지를 잡고 있는 커널 영역 */
+} overlay_allocation;
+
+static area_id sGTTArea = -1;
+static volatile uint32* sGTT = NULL;
+static uint32 sGTTEntries = 0;
+static uint32 sScratchEntry = 0;
+static uint32 sWindowFirst = 0;		/* 창의 첫 GTT 칸 */
+static sem_id sOverlayLock = -1;
+static uint8 sWindowUsed[OVERLAY_WINDOW_PAGES];
+static overlay_allocation sAllocations[OVERLAY_MAX_BUFFERS];
+
 static const char* sDeviceNames[] = { "graphics/poulsbo", NULL };
 
 
@@ -47,6 +75,197 @@ static uint32
 read32(uint32 offset)
 {
 	return *(volatile uint32*)(sRegisters + offset);
+}
+
+
+/* 앞선 GTT 쓰기가 모두 닿게 마지막 칸을 읽고, 캐시를 비운다. 페이지를
+   잡을 때 커널이 캐시를 거쳐 지운 내용이 나중에 밀려 나와 버퍼를 덮지
+   않게 하려는 것이다 (intel_gart 의 intel_flush_tlbs 와 같다). */
+static void
+flush_gtt(void)
+{
+	(void)sGTT[sGTTEntries - 1];
+	__asm__ __volatile__("wbinvd" ::: "memory");
+}
+
+
+static void
+unbind_pages(uint32 first, uint32 pages)
+{
+	uint32 i;
+	for (i = 0; i < pages; i++) {
+		sGTT[sWindowFirst + first + i] = sScratchEntry;
+		sWindowUsed[first + i] = 0;
+	}
+	flush_gtt();
+}
+
+
+/* 페이지를 잡아 창의 [first, first + pages) 칸에 묶는다. */
+static status_t
+bind_new_pages(uint32 first, uint32 pages, area_id* _area,
+	uint32* _physical)
+{
+	physical_entry entry;
+	uint8* address;
+	area_id area;
+	uint32 i;
+
+	area = create_area("poulsbo overlay memory", (void**)&address,
+		B_ANY_KERNEL_ADDRESS, pages * B_PAGE_SIZE, B_FULL_LOCK,
+		POULSBO_AREA_PROTECTION);
+	if (area < B_OK)
+		return area;
+	memset(address, 0, pages * B_PAGE_SIZE);
+
+	for (i = 0; i < pages; i++) {
+		if (get_memory_map(address + i * B_PAGE_SIZE, B_PAGE_SIZE, &entry, 1)
+				!= B_OK
+			|| (uint64)entry.address + B_PAGE_SIZE > 0x100000000ULL) {
+			/* GTT 칸은 32 비트 물리 주소만 담는다 */
+			unbind_pages(first, i);
+			delete_area(area);
+			return B_NO_MEMORY;
+		}
+		if (i == 0)
+			*_physical = (uint32)entry.address;
+		sGTT[sWindowFirst + first + i] = (uint32)entry.address | 1;
+		sWindowUsed[first + i] = 1;
+	}
+	flush_gtt();
+	*_area = area;
+	return B_OK;
+}
+
+
+/* GTT 끝의 32 MB 를 오버레이 창으로 연다. 실패해도 드라이버는 그대로
+   동작하고, 오버레이만 없다. */
+static void
+open_overlay_window(void)
+{
+	uint32 i, stolenPages;
+
+	sGTTArea = map_physical_memory("poulsbo gtt",
+		sPCIInfo.u.h0.base_registers[3], sPCIInfo.u.h0.base_register_sizes[3],
+		B_ANY_KERNEL_ADDRESS, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA,
+		(void**)&sGTT);
+	if (sGTTArea < B_OK)
+		return;
+	sGTTEntries = sPCIInfo.u.h0.base_register_sizes[3] / 4;
+	if (sGTTEntries > sPCIInfo.u.h0.base_register_sizes[2] / B_PAGE_SIZE)
+		sGTTEntries = sPCIInfo.u.h0.base_register_sizes[2] / B_PAGE_SIZE;
+	if (sGTTEntries < 2 * OVERLAY_WINDOW_PAGES)
+		goto fail;
+	/* VAIO P 의 BIOS 는 스톨른 뒤의 칸을 모두 한 스크래치 페이지로 채우고,
+	   맨 마지막 칸 하나만 다른 페이지에 둔다. 그 칸은 건드리지 않고, 창은
+	   그 바로 앞에서 끝난다. 스크래치 값은 스톨른 바로 다음 칸에서 읽는다. */
+	stolenPages = (sShared->stolen_size + B_PAGE_SIZE - 1) / B_PAGE_SIZE;
+	sWindowFirst = sGTTEntries - 1 - OVERLAY_WINDOW_PAGES;
+	if (sWindowFirst <= stolenPages)
+		goto fail;
+	sScratchEntry = sGTT[stolenPages];
+	if ((sScratchEntry & 1) == 0)
+		goto fail;
+	for (i = sWindowFirst; i < sWindowFirst + OVERLAY_WINDOW_PAGES; i++) {
+		if (sGTT[i] != sScratchEntry) {
+			TRACE("GTT 칸 %u 이 쓰이고 있다 (%08x) - 오버레이 없음\n",
+				(unsigned)i, (unsigned)sGTT[i]);
+			goto fail;
+		}
+	}
+
+	sOverlayLock = create_sem(1, "poulsbo overlay");
+	if (sOverlayLock < B_OK)
+		goto fail;
+	memset(sWindowUsed, 0, sizeof(sWindowUsed));
+	memset(sAllocations, 0, sizeof(sAllocations));
+
+	sShared->overlay_window_gtt = sWindowFirst * B_PAGE_SIZE;
+	sShared->overlay_window_size = OVERLAY_WINDOW_PAGES * B_PAGE_SIZE;
+	TRACE("오버레이 창: GTT %08x, %u MB, 스크래치 %08x\n",
+		(unsigned)sShared->overlay_window_gtt,
+		(unsigned)(sShared->overlay_window_size >> 20),
+		(unsigned)sScratchEntry);
+	return;
+
+fail:
+	if (sOverlayLock >= B_OK) delete_sem(sOverlayLock);
+	if (sGTTArea >= B_OK) delete_area(sGTTArea);
+	sOverlayLock = sGTTArea = -1;
+	sGTT = NULL;
+}
+
+
+static void
+free_allocation(overlay_allocation* allocation)
+{
+	unbind_pages(allocation->first, allocation->pages);
+	delete_area(allocation->area);
+	memset(allocation, 0, sizeof(*allocation));
+}
+
+
+static status_t
+allocate_overlay_memory(void* owner, poulsbo_overlay_memory* memory)
+{
+	uint32 pages, run, first, i, slot;
+	status_t status;
+
+	if (sShared->overlay_window_size == 0)
+		return B_NOT_SUPPORTED;
+	pages = (memory->size + B_PAGE_SIZE - 1) / B_PAGE_SIZE;
+	if (pages == 0 || pages > OVERLAY_WINDOW_PAGES)
+		return B_BAD_VALUE;
+
+	for (slot = 0; slot < OVERLAY_MAX_BUFFERS; slot++) {
+		if (sAllocations[slot].pages == 0)
+			break;
+	}
+	if (slot == OVERLAY_MAX_BUFFERS)
+		return B_NO_MEMORY;
+
+	/* 첫 맞는 자리 */
+	run = 0;
+	first = 0;
+	for (i = 0; i < OVERLAY_WINDOW_PAGES; i++) {
+		if (sWindowUsed[i]) {
+			run = 0;
+			continue;
+		}
+		if (run == 0)
+			first = i;
+		if (++run == pages)
+			break;
+	}
+	if (run < pages)
+		return B_NO_MEMORY;
+
+	status = bind_new_pages(first, pages, &sAllocations[slot].area,
+		&memory->physical);
+	if (status != B_OK)
+		return status;
+	sAllocations[slot].owner = owner;
+	sAllocations[slot].first = first;
+	sAllocations[slot].pages = pages;
+	memory->offset = first * B_PAGE_SIZE;
+	memory->area = sAllocations[slot].area;
+	return B_OK;
+}
+
+
+static status_t
+free_overlay_memory(void* owner, uint32 offset)
+{
+	uint32 slot;
+	for (slot = 0; slot < OVERLAY_MAX_BUFFERS; slot++) {
+		if (sAllocations[slot].pages != 0
+			&& sAllocations[slot].owner == owner
+			&& sAllocations[slot].first * B_PAGE_SIZE == offset) {
+			free_allocation(&sAllocations[slot]);
+			return B_OK;
+		}
+	}
+	return B_BAD_VALUE;
 }
 
 
@@ -224,6 +443,7 @@ init_driver(void)
 	sShared->sprite_size = stolenSize > sShared->sprite_offset
 		? stolenSize - sShared->sprite_offset : 0;
 	read_current_mode(&sShared->current_mode);
+	open_overlay_window();
 
 	TRACE("%ux%u, stride %u, 스톨른 %08x (%u KB), 커서 %08x, "
 		"스프라이트 %u KB\n",
@@ -251,6 +471,15 @@ error:
 void
 uninit_driver(void)
 {
+	uint32 slot;
+	if (sGTT != NULL) {
+		for (slot = 0; slot < OVERLAY_MAX_BUFFERS; slot++) {
+			if (sAllocations[slot].pages != 0)
+				free_allocation(&sAllocations[slot]);
+		}
+	}
+	if (sOverlayLock >= B_OK) delete_sem(sOverlayLock);
+	if (sGTTArea >= B_OK) delete_area(sGTTArea);
 	if (sSharedArea >= B_OK) delete_area(sSharedArea);
 	if (sCursorArea >= B_OK) delete_area(sCursorArea);
 	if (sFramebufferArea >= B_OK) delete_area(sFramebufferArea);
@@ -267,11 +496,13 @@ publish_devices(void)
 }
 
 
+/* 열린 장치마다 cookie 를 따로 둔다. 오버레이 메모리는 그 cookie 에
+   딸리고, 장치가 닫히면(app_server 가 죽어도) 함께 풀린다. */
 static status_t
 device_open(const char* name, uint32 flags, void** cookie)
 {
-	*cookie = NULL;
-	return B_OK;
+	*cookie = malloc(1);
+	return *cookie != NULL ? B_OK : B_NO_MEMORY;
 }
 
 
@@ -285,6 +516,16 @@ device_close(void* cookie)
 static status_t
 device_free(void* cookie)
 {
+	uint32 slot;
+	if (sOverlayLock >= B_OK && acquire_sem(sOverlayLock) == B_OK) {
+		for (slot = 0; slot < OVERLAY_MAX_BUFFERS; slot++) {
+			if (sAllocations[slot].pages != 0
+				&& sAllocations[slot].owner == cookie)
+				free_allocation(&sAllocations[slot]);
+		}
+		release_sem(sOverlayLock);
+	}
+	free(cookie);
 	return B_OK;
 }
 
@@ -336,6 +577,31 @@ device_control(void* cookie, uint32 op, void* buffer, size_t length)
 			if (user_memcpy(buffer, &data, sizeof(data)) < B_OK)
 				return B_BAD_ADDRESS;
 			return B_OK;
+		}
+
+		case POULSBO_ALLOCATE_OVERLAY_MEMORY:
+		case POULSBO_FREE_OVERLAY_MEMORY:
+		{
+			poulsbo_overlay_memory memory;
+			status_t status;
+			if (user_memcpy(&memory, buffer, sizeof(memory)) < B_OK)
+				return B_BAD_ADDRESS;
+			if (memory.magic != POULSBO_PRIVATE_MAGIC)
+				return B_BAD_VALUE;
+			if (sOverlayLock < B_OK)
+				return B_NOT_SUPPORTED;
+			status = acquire_sem(sOverlayLock);
+			if (status != B_OK)
+				return status;
+			if (op == POULSBO_ALLOCATE_OVERLAY_MEMORY)
+				status = allocate_overlay_memory(cookie, &memory);
+			else
+				status = free_overlay_memory(cookie, memory.offset);
+			release_sem(sOverlayLock);
+			if (status == B_OK
+				&& user_memcpy(buffer, &memory, sizeof(memory)) < B_OK)
+				return B_BAD_ADDRESS;
+			return status;
 		}
 	}
 	return B_DEV_INVALID_IOCTL;
